@@ -66,6 +66,7 @@ import (
 	"tailscale.com/net/netutil"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/routemanager"
+	"tailscale.com/net/subnetmap"
 	"tailscale.com/net/traffic"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/net/tsdial"
@@ -1104,6 +1105,10 @@ func (b *LocalBackend) initPrefsFromConfig(conf *conffile.Config) error {
 		return fmt.Errorf("error parsing config to prefs: %w", err)
 	}
 	p.ApplyEdits(&mp)
+	pruneSubnetMappings(p, &mp)
+	if err := subnetmap.ValidateAll(p.SubnetMappings, p.AdvertiseRoutes); err != nil {
+		return err
+	}
 	if err := b.pm.SetPrefs(p.View(), ipn.NetworkProfile{}); err != nil {
 		return err
 	}
@@ -1159,6 +1164,10 @@ func (b *LocalBackend) setConfigLocked(conf *conffile.Config) error {
 		return fmt.Errorf("error parsing config to prefs: %w", err)
 	}
 	p.ApplyEdits(&mp)
+	pruneSubnetMappings(p, &mp)
+	if err := subnetmap.ValidateAll(p.SubnetMappings, p.AdvertiseRoutes); err != nil {
+		return err
+	}
 	b.setStaticEndpointsFromConfigLocked(conf)
 	b.setPrefsLocked(p)
 
@@ -5145,6 +5154,13 @@ func generateInterceptVIPServicesTCPPortFunc(svcAddrPorts map[netip.Addr]func(ui
 func (b *LocalBackend) setAtomicValuesFromPrefsLocked(p ipn.PrefsView) {
 	b.sshAtomicBool.Store(p.Valid() && p.RunSSH() && envknob.CanSSHD())
 	b.setExposeRemoteWebClientAtomicBoolLocked(p)
+	if tunWrap, ok := b.sys.Tun.GetOK(); ok {
+		var mappings []subnetmap.Mapping
+		if buildfeatures.HasAdvertiseRoutes && p.Valid() {
+			mappings = p.SubnetMappings().AsSlice()
+		}
+		tunWrap.SetSubnetMappings(mappings)
+	}
 
 	if !p.Valid() {
 		b.containsViaIPFuncAtomic.Store(ipset.FalseContainsIPFunc())
@@ -5675,10 +5691,21 @@ func (b *LocalBackend) checkAutoUpdatePrefsLocked(p *ipn.Prefs) error {
 	return nil
 }
 
-// checkAdvertiseRoutes validates that all advertised routes have
-// properly masked prefixes (no non-address bits set).
+// 只更新路由时，保留仍在公布的映射。
+func pruneSubnetMappings(p *ipn.Prefs, mp *ipn.MaskedPrefs) {
+	if mp.AdvertiseRoutesSet && !mp.SubnetMappingsSet && len(p.SubnetMappings) > 0 {
+		p.SubnetMappings = slices.DeleteFunc(p.SubnetMappings, func(m subnetmap.Mapping) bool {
+			return !slices.Contains(p.AdvertiseRoutes, m.Mapped)
+		})
+	}
+}
+
+// checkAdvertiseRoutes 检查路由前缀和网段映射。
 func checkAdvertiseRoutes(p *ipn.Prefs) error {
 	var errs []error
+	if err := subnetmap.ValidateAll(p.SubnetMappings, p.AdvertiseRoutes); err != nil {
+		errs = append(errs, err)
+	}
 	for _, route := range p.AdvertiseRoutes {
 		if route != route.Masked() {
 			errs = append(errs, fmt.Errorf("route %s has non-address bits set; expected %s", route, route.Masked()))
@@ -6054,6 +6081,7 @@ func (b *LocalBackend) editPrefsLocked(actor ipnauth.Actor, mp *ipn.MaskedPrefs)
 
 	p1 := b.pm.CurrentPrefs().AsStruct()
 	p1.ApplyEdits(mp)
+	pruneSubnetMappings(p1, mp)
 
 	if err := b.checkPrefsLocked(p1); err != nil {
 		b.logf("EditPrefs check error: %v", err)

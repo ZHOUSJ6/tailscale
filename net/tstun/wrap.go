@@ -28,6 +28,7 @@ import (
 	"tailscale.com/net/packet"
 	"tailscale.com/net/packet/checksum"
 	"tailscale.com/net/routemanager"
+	"tailscale.com/net/subnetmap"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/syncs"
 	"tailscale.com/tstime/mono"
@@ -124,6 +125,7 @@ type Wrapper struct {
 
 	// peerConfig stores the current NAT configuration.
 	peerConfig atomic.Pointer[peerConfigTable]
+	subnetMap  atomic.Pointer[subnetmap.Table]
 
 	// readQueues wrap the queues of the underlying device.
 	readQueues []*wrapperQueue
@@ -747,6 +749,36 @@ func (t *Wrapper) SetPeerRoutes(native4, native6 netip.Addr, routes *bart.Table[
 	}
 }
 
+// SetSubnetMappings 更新网段映射，传入空列表可清空映射。
+func (t *Wrapper) SetSubnetMappings(mappings []subnetmap.Mapping) {
+	if t.subnetMap.Load().Equal(mappings) {
+		return
+	}
+	t.subnetMap.Store(subnetmap.NewTable(mappings))
+}
+
+func (t *Wrapper) mapSubnetInbound(p *packet.Parsed) {
+	m := t.subnetMap.Load()
+	if m == nil || p.IPProto == ipproto.Unknown {
+		return
+	}
+	if dst, ok := m.MapInbound(p.Dst.Addr()); ok {
+		checksum.UpdateDstAddr(p, dst)
+	}
+	checksum.UpdateICMPErrorEmbeddedAddr(p, true, m.MapInbound)
+}
+
+func (t *Wrapper) mapSubnetOutbound(p *packet.Parsed) {
+	m := t.subnetMap.Load()
+	if m == nil || p.IPProto == ipproto.Unknown {
+		return
+	}
+	if src, ok := m.MapOutbound(p.Src.Addr()); ok {
+		checksum.UpdateSrcAddr(p, src)
+	}
+	checksum.UpdateICMPErrorEmbeddedAddr(p, false, m.MapOutbound)
+}
+
 var (
 	magicDNSIPPort   = netip.AddrPortFrom(tsaddr.TailscaleServiceIP(), 0) // 100.100.100.100:0
 	magicDNSIPPortv6 = netip.AddrPortFrom(tsaddr.TailscaleServiceIPv6(), 0)
@@ -811,6 +843,8 @@ func (t *Wrapper) filterPacketOutboundToWireGuard(p *packet.Parsed, pc *peerConf
 			return res, gro
 		}
 	}
+
+	t.mapSubnetOutbound(p)
 
 	// If the outbound packet is to a jailed peer, use our jailed peer
 	// packet filter.
@@ -928,6 +962,8 @@ func (q *wrapperQueue) Read(slab []byte, packets []tun.ReadPacket) (int, error) 
 				metricPacketOutDrop.Add(1)
 				continue
 			}
+		} else {
+			t.mapSubnetOutbound(p)
 		}
 		if buildfeatures.HasNetLog {
 			if update := t.connCounter.Load(); update != nil {
@@ -1079,6 +1115,11 @@ func (t *Wrapper) injectedRead(res tunInjectedRead, slab []byte, packets []tun.R
 	defer parsedPacketPool.Put(p)
 	p.Decode(pkt)
 
+	if res.packet != nil {
+		invertGSOChecksum(pkt, gso)
+	}
+	t.mapSubnetOutbound(p)
+
 	// Record reverse-flow connection-tracking state for this outbound packet so
 	// that inbound replies are admitted by the filter. Injected packets bypass
 	// the regular RunOut path that records this state for UDP/SCTP flows; doing
@@ -1101,11 +1142,6 @@ func (t *Wrapper) injectedRead(res tunInjectedRead, slab []byte, packets []tun.R
 		}
 	}
 
-	// Raw injected packets (including DNS and TSMP replies) already have a
-	// complete checksum and are also used in builds without netstack.
-	if res.packet != nil {
-		invertGSOChecksum(pkt, gso)
-	}
 	// Check if this is a packet for conn25-style app connectors,
 	// and perform the necessary NAT. The main case that requires
 	// NAT from netstack toward WireGuard is an SNAT on return traffic
@@ -1272,6 +1308,8 @@ func (t *Wrapper) filterPacketInboundFromWireGuard(p *packet.Parsed, captHook pa
 		}
 	}
 
+	t.mapSubnetInbound(p)
+
 	if t.PostFilterPacketInboundFromWireGuard != nil {
 		var res filter.Response
 		res, gro = t.PostFilterPacketInboundFromWireGuard(p, t, gro)
@@ -1318,6 +1356,8 @@ func (t *Wrapper) WriteTo(flow int, buffs [][]byte, offset int) (int, error) {
 				buffs[i] = buff
 				i++
 			}
+		} else {
+			t.mapSubnetInbound(p)
 		}
 	}
 	if buffsGRO != nil {

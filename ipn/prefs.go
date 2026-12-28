@@ -24,6 +24,7 @@ import (
 	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/netaddr"
+	"tailscale.com/net/subnetmap"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/opt"
@@ -202,6 +203,9 @@ type Prefs struct {
 	// Tailscale network as reachable through the current
 	// node.
 	AdvertiseRoutes []netip.Prefix
+
+	// SubnetMappings 的每个映射网段都必须同时出现在 AdvertiseRoutes 中。
+	SubnetMappings []subnetmap.Mapping `json:",omitempty"`
 
 	// AdvertiseServices specifies the list of services that this
 	// node can serve as a destination for. Note that an advertised
@@ -397,6 +401,7 @@ type MaskedPrefs struct {
 	ForceDaemonSet                bool                `json:",omitempty"`
 	EggSet                        bool                `json:",omitempty"`
 	AdvertiseRoutesSet            bool                `json:",omitempty"`
+	SubnetMappingsSet             bool                `json:",omitempty"`
 	AdvertiseServicesSet          bool                `json:",omitempty"`
 	SyncSet                       bool                `json:",omitzero"`
 	NoSNATSet                     bool                `json:",omitempty"`
@@ -613,6 +618,9 @@ func (p *Prefs) pretty(goos string) string {
 		if len(p.AdvertiseRoutes) > 0 || goos == "linux" {
 			fmt.Fprintf(&sb, "routes=%v ", p.AdvertiseRoutes)
 		}
+		if len(p.SubnetMappings) > 0 {
+			fmt.Fprintf(&sb, "subnetMappings=%v ", p.SubnetMappings)
+		}
 		if len(p.AdvertiseRoutes) > 0 || p.NoSNAT {
 			fmt.Fprintf(&sb, "snat=%v ", !p.NoSNAT)
 		}
@@ -728,6 +736,7 @@ func (p *Prefs) Equals(p2 *Prefs) bool {
 		p.Tailnet == p2.Tailnet &&
 		slices.Equal(p.AdvertiseTags, p2.AdvertiseTags) &&
 		slices.Equal(p.AdvertiseRoutes, p2.AdvertiseRoutes) &&
+		slices.Equal(p.SubnetMappings, p2.SubnetMappings) &&
 		slices.Equal(p.AdvertiseServices, p2.AdvertiseServices) &&
 		p.Persist.Equals(p2.Persist) &&
 		p.AutoUpdate.Equals(p2.AutoUpdate) &&

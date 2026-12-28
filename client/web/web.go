@@ -955,12 +955,16 @@ func (s *Server) serveGetNodeData(w http.ResponseWriter, r *http.Request) {
 	}
 	data.AdvertisingExitNodeApproved = routeApproved(tsaddr.AllIPv4()) || routeApproved(tsaddr.AllIPv6())
 
+	mappedRoutes := make(map[netip.Prefix]string, len(prefs.SubnetMappings))
+	for _, m := range prefs.SubnetMappings {
+		mappedRoutes[m.Mapped] = m.String()
+	}
 	for _, r := range prefs.AdvertiseRoutes {
 		if tsaddr.IsExitRoute(r) {
 			data.AdvertisingExitNode = true
 		} else {
 			data.AdvertisedRoutes = append(data.AdvertisedRoutes, subnetRoute{
-				Route:    r.String(),
+				Route:    cmp.Or(mappedRoutes[r], r.String()),
 				Approved: routeApproved(r),
 			})
 		}
@@ -1089,44 +1093,31 @@ func (s *Server) servePostRoutes(ctx context.Context, data postRoutesRequest) er
 	if err != nil {
 		return err
 	}
-	var currNonExitRoutes []string
-	var currAdvertisingExitNode bool
-	for _, r := range prefs.AdvertiseRoutes {
-		if tsaddr.IsExitRoute(r) {
-			currAdvertisingExitNode = true
-			continue
-		}
-		currNonExitRoutes = append(currNonExitRoutes, r.String())
-	}
-	// For each group of fields not being set, preserve the current prefs.
 	if !data.SetExitNode {
-		data.AdvertiseExitNode = currAdvertisingExitNode
+		data.AdvertiseExitNode = tsaddr.ContainsExitRoute(views.SliceOf(prefs.AdvertiseRoutes))
 		data.UseExitNode = prefs.ExitNodeID
 	}
-	if !data.SetRoutes {
-		data.AdvertiseRoutes = currNonExitRoutes
+
+	p := &ipn.MaskedPrefs{
+		AdvertiseRoutesSet: true,
+		SubnetMappingsSet:  data.SetRoutes,
+		ExitNodeIDSet:      true,
+		Prefs:              ipn.Prefs{ExitNodeID: data.UseExitNode},
+	}
+	if data.SetRoutes {
+		p.AdvertiseRoutes, p.SubnetMappings, err = netutil.CalcAdvertiseRoutesAndMappings(strings.Join(data.AdvertiseRoutes, ","), data.AdvertiseExitNode)
+		if err != nil {
+			return err
+		}
+	} else {
+		prefs.SetAdvertiseExitNode(data.AdvertiseExitNode)
+		p.AdvertiseRoutes = prefs.AdvertiseRoutes
 	}
 
-	// Calculate routes.
-	routesStr := strings.Join(data.AdvertiseRoutes, ",")
-	routes, err := netutil.CalcAdvertiseRoutes(routesStr, data.AdvertiseExitNode)
-	if err != nil {
-		return err
-	}
-
-	if !data.UseExitNode.IsZero() && tsaddr.ContainsExitRoutes(views.SliceOf(routes)) {
+	if !data.UseExitNode.IsZero() && p.AdvertisesExitNode() {
 		return errors.New("cannot use and advertise exit node at same time")
 	}
 
-	// Make prefs update.
-	p := &ipn.MaskedPrefs{
-		AdvertiseRoutesSet: true,
-		ExitNodeIDSet:      true,
-		Prefs: ipn.Prefs{
-			ExitNodeID:      data.UseExitNode,
-			AdvertiseRoutes: routes,
-		},
-	}
 	_, err = s.lc.EditPrefs(ctx, p)
 	return err
 }

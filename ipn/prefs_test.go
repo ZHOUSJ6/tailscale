@@ -17,6 +17,7 @@ import (
 	"go4.org/mem"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/netaddr"
+	"tailscale.com/net/subnetmap"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstest"
 	"tailscale.com/types/key"
@@ -56,6 +57,7 @@ func TestPrefsEqual(t *testing.T) {
 		"ForceDaemon",
 		"Egg",
 		"AdvertiseRoutes",
+		"SubnetMappings",
 		"AdvertiseServices",
 		"Sync",
 		"NoSNAT",
@@ -1309,5 +1311,28 @@ func TestParseAutoExitNodeString(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSubnetMappingPrefs(t *testing.T) {
+	m := subnetmap.Mapping{Real: netip.MustParsePrefix("192.168.1.0/24"), Mapped: netip.MustParsePrefix("10.1.1.0/24")}
+	p := &Prefs{AdvertiseRoutes: []netip.Prefix{m.Mapped}}
+	mp := &MaskedPrefs{Prefs: Prefs{SubnetMappings: []subnetmap.Mapping{m}}, SubnetMappingsSet: true}
+	before := p.Clone()
+	p.ApplyEdits(mp)
+	if p.Equals(before) || p.View().SubnetMappings().At(0) != m {
+		t.Fatal("映射未生效")
+	}
+	clone := p.Clone()
+	if !clone.Equals(p) || !strings.Contains(p.Pretty(), "subnetMappings=["+m.String()+"]") {
+		t.Fatal(p.Pretty())
+	}
+	clone.SubnetMappings[0].Real = netip.MustParsePrefix("192.168.2.0/24")
+	if p.Equals(clone) || p.SubnetMappings[0] != m {
+		t.Fatal("克隆后修改映射影响了原配置")
+	}
+	p.ApplyEdits(&MaskedPrefs{SubnetMappingsSet: true})
+	if !p.Equals(before) {
+		t.Fatal("映射未清空")
 	}
 }

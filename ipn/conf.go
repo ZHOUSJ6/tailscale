@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 
+	"tailscale.com/net/subnetmap"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/opt"
@@ -32,9 +34,10 @@ type ConfigVAlpha struct {
 	ExitNode                   *string  `json:"exitNode,omitempty"` // IP, StableID, or MagicDNS base name
 	AllowLANWhileUsingExitNode opt.Bool `json:"allowLANWhileUsingExitNode,omitempty"`
 
-	AdvertiseRoutes   []netip.Prefix `json:",omitempty"`
-	AdvertiseExitNode opt.Bool       `json:",omitzero"`
-	DisableSNAT       opt.Bool       `json:",omitzero"`
+	AdvertiseRoutes        []netip.Prefix      `json:",omitempty"`
+	AdvertiseRouteMappings []subnetmap.Mapping `json:",omitempty"`
+	AdvertiseExitNode      opt.Bool            `json:",omitzero"`
+	DisableSNAT            opt.Bool            `json:",omitzero"`
 
 	AdvertiseServices []string `json:",omitempty"`
 
@@ -124,8 +127,21 @@ func (c *ConfigVAlpha) ToPrefs() (MaskedPrefs, error) {
 		if err := errors.Join(routeErrs...); err != nil {
 			return mp, err
 		}
-		mp.AdvertiseRoutes = c.AdvertiseRoutes
+		mp.AdvertiseRoutes = slices.Clone(c.AdvertiseRoutes)
 		mp.AdvertiseRoutesSet = true
+	}
+	if c.AdvertiseRouteMappings != nil {
+		mp.SubnetMappings = slices.Clone(c.AdvertiseRouteMappings)
+		mp.SubnetMappingsSet = true
+		mp.AdvertiseRoutesSet = true
+		for _, m := range mp.SubnetMappings {
+			if !slices.Contains(mp.AdvertiseRoutes, m.Mapped) {
+				mp.AdvertiseRoutes = append(mp.AdvertiseRoutes, m.Mapped)
+			}
+		}
+		if err := subnetmap.ValidateAll(mp.SubnetMappings, mp.AdvertiseRoutes); err != nil {
+			return mp, err
+		}
 	}
 	if c.AdvertiseExitNode.EqualBool(true) {
 		if mp.AdvertiseRoutesSet {

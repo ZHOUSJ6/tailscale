@@ -68,6 +68,65 @@ func UpdateDstAddr(q *packet.Parsed, dst netip.Addr) {
 	}
 }
 
+// UpdateICMPErrorEmbeddedAddr 改写 ICMP 差错报文引用的原始 IP 头。
+// src 为真时改写源地址，否则改写目标地址。未命中映射时保留原报文。
+func UpdateICMPErrorEmbeddedAddr(q *packet.Parsed, src bool, mapAddr func(netip.Addr) (netip.Addr, bool)) bool {
+	if q.IPProto != ipproto.ICMPv4 && q.IPProto != ipproto.ICMPv6 {
+		return false
+	}
+	// Payload 从 ICMP 头第 5 字节开始，前 4 字节仍属于差错报文头。
+	payload := q.Payload()
+	if len(payload) < 4 {
+		return false
+	}
+	inner := payload[4:]
+	typ := q.Transport()[0]
+	if q.IPProto == ipproto.ICMPv4 {
+		// 参数问题的类型号是十进制 12。
+		switch packet.ICMP4Type(typ) {
+		case packet.ICMP4Unreachable, packet.ICMP4TimeExceeded, 12:
+		default:
+			return false
+		}
+		if len(inner) < 20 || inner[0]>>4 != 4 {
+			return false
+		}
+		if ihl := int(inner[0]&0xf) * 4; ihl < 20 || ihl > len(inner) {
+			return false
+		}
+		field := inner[16:20]
+		if src {
+			field = inner[12:16]
+		}
+		addr, ok := mapAddr(netip.AddrFrom4([4]byte(field)))
+		if !ok {
+			return false
+		}
+		v4 := addr.As4()
+		// 地址和内层校验和的变化相互抵消，外层 ICMPv4 校验和不变。
+		updateV4Checksum(inner[10:12], field, v4[:])
+		copy(field, v4[:])
+	} else {
+		if packet.ICMP6Type(typ) < packet.ICMP6Unreachable || packet.ICMP6Type(typ) > packet.ICMP6ParamProblem ||
+			len(inner) < minIPv6Header || inner[0]>>4 != 6 {
+			return false
+		}
+		field := inner[24:40]
+		if src {
+			field = inner[8:24]
+		}
+		old := netip.AddrFrom16([16]byte(field))
+		addr, ok := mapAddr(old)
+		if !ok {
+			return false
+		}
+		v6 := addr.As16()
+		copy(field, v6[:])
+		updateV6PacketChecksums(q, old, addr)
+	}
+	return true
+}
+
 // updateV4PacketChecksums updates the checksums in the packet buffer.
 // Currently (2023-03-01) only TCP/UDP/ICMP over IPv4 is supported.
 // p is modified in place.

@@ -27,6 +27,7 @@ import (
 	"tailscale.com/internal/client/tailscale"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/net/subnetmap"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tka"
 	"tailscale.com/tstest"
@@ -347,6 +348,19 @@ func TestCheckForAccidentalSettingReverts(t *testing.T) {
 				NoStatefulFiltering: opt.NewBool(true),
 			},
 			want: "",
+		},
+		{
+			name:  "advertise_exit_node_over_mapping",
+			flags: []string{"--advertise-exit-node"},
+			curPrefs: &ipn.Prefs{
+				ControlURL:          ipn.DefaultControlURL,
+				CorpDNS:             true,
+				NetfilterMode:       preftype.NetfilterOn,
+				AdvertiseRoutes:     []netip.Prefix{netip.MustParsePrefix("10.1.1.0/24")},
+				SubnetMappings:      []subnetmap.Mapping{{Real: netip.MustParsePrefix("192.168.1.0/24"), Mapped: netip.MustParsePrefix("10.1.1.0/24")}},
+				NoStatefulFiltering: opt.NewBool(true),
+			},
+			want: accidentalUpPrefix + " --advertise-exit-node --advertise-routes=192.168.1.0/24-\\>10.1.1.0/24",
 		},
 		{
 			name:  "advertise_exit_node_over_existing_routes",
@@ -1316,6 +1330,7 @@ func TestUpdatePrefs(t *testing.T) {
 			env: upCheckEnv{backendState: "Running"},
 			wantJustEditMP: &ipn.MaskedPrefs{
 				AdvertiseRoutesSet:        true,
+				SubnetMappingsSet:         true,
 				AdvertiseTagsSet:          true,
 				AppConnectorSet:           true,
 				ControlURLSet:             true,

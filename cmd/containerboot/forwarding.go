@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"tailscale.com/net/subnetmap"
 	"tailscale.com/util/linuxfw"
 )
 
@@ -52,9 +53,19 @@ func ensureIPForwarding(root, clusterProxyTargetIP, tailnetTargetIP, tailnetTarg
 	}
 	if routes != nil && *routes != "" {
 		for route := range strings.SplitSeq(*routes, ",") {
-			cidr, err := netip.ParsePrefix(route)
-			if err != nil {
-				return fmt.Errorf("invalid subnet route: %v", err)
+			var cidr netip.Prefix
+			if strings.Contains(route, "->") {
+				m, err := subnetmap.Parse(route)
+				if err != nil {
+					return err
+				}
+				cidr = m.Mapped
+			} else {
+				var err error
+				cidr, err = netip.ParsePrefix(route)
+				if err != nil {
+					return fmt.Errorf("invalid subnet route: %v", err)
+				}
 			}
 			if cidr.Addr().Is4() {
 				v4Forwarding = true

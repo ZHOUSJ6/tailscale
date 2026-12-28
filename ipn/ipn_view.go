@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"tailscale.com/drive"
+	"tailscale.com/net/subnetmap"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tailcfg/peercap"
 	"tailscale.com/types/opt"
@@ -365,6 +366,11 @@ func (v PrefsView) AdvertiseRoutes() views.Slice[netip.Prefix] {
 	return views.SliceOf(v.ж.AdvertiseRoutes)
 }
 
+// SubnetMappings 的每个映射网段都必须同时出现在 AdvertiseRoutes 中。
+func (v PrefsView) SubnetMappings() views.Slice[subnetmap.Mapping] {
+	return views.SliceOf(v.ж.SubnetMappings)
+}
+
 // AdvertiseServices specifies the list of services that this
 // node can serve as a destination for. Note that an advertised
 // service must still go through the approval process from the
@@ -532,6 +538,7 @@ var _PrefsViewNeedsRegeneration = Prefs(struct {
 	ForceDaemon                bool
 	Egg                        bool
 	AdvertiseRoutes            []netip.Prefix
+	SubnetMappings             []subnetmap.Mapping
 	AdvertiseServices          []string
 	Sync                       opt.Bool
 	NoSNAT                     bool

@@ -25,6 +25,8 @@ import (
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/memnet"
+	"tailscale.com/net/subnetmap"
+	"tailscale.com/net/tsaddr"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tailcfg/peercap"
 	"tailscale.com/types/views"
@@ -1492,6 +1494,14 @@ func mockLocalAPI(t *testing.T, whoIs map[string]*apitype.WhoIsResponse, self fu
 		case "/localapi/v0/prefs":
 			writeJSON(w, prefs())
 			return
+		case "/localapi/v0/debug-packet-filter-rules":
+			writeJSON(w, []tailcfg.FilterRule{})
+		case "/localapi/v0/update/check":
+			writeJSON(w, tailcfg.ClientVersion{})
+		case "/localapi/v0/profiles/current":
+			writeJSON(w, ipn.LoginProfile{})
+		case "/localapi/v0/profiles/":
+			writeJSON(w, []ipn.LoginProfile{})
 		case "/localapi/v0/upload-client-metrics":
 			type metricName struct {
 				Name string `json:"name"`
@@ -1630,13 +1640,54 @@ func TestCSRFProtect(t *testing.T) {
 	}
 }
 
+func TestServeGetNodeDataSubnetMappings(t *testing.T) {
+	p := netip.MustParsePrefix
+	v4 := subnetmap.Mapping{Real: p("192.168.1.0/24"), Mapped: p("10.1.1.0/24")}
+	v6 := subnetmap.Mapping{Real: p("fd00::/64"), Mapped: p("2001:db8::/64")}
+	plain := p("172.16.0.0/16")
+	allowed := views.SliceOf([]netip.Prefix{v4.Mapped, v6.Real, plain})
+	lal := memnet.Listen("local-tailscaled.sock:80")
+	defer lal.Close()
+	localapi := mockLocalAPI(t, nil, func() *ipnstate.PeerStatus {
+		return &ipnstate.PeerStatus{AllowedIPs: &allowed}
+	}, func() *ipn.Prefs {
+		return &ipn.Prefs{
+			AdvertiseRoutes: []netip.Prefix{v4.Mapped, plain, tsaddr.AllIPv4(), tsaddr.AllIPv6(), v6.Mapped},
+			SubnetMappings:  []subnetmap.Mapping{v6, v4},
+		}
+	}, nil)
+	defer localapi.Close()
+	go localapi.Serve(lal)
+	s := &Server{lc: &local.Client{Dial: lal.Dial}, polc: policyclient.NoPolicyClient{}, logf: t.Logf}
+	w := httptest.NewRecorder()
+	s.serveGetNodeData(w, httptest.NewRequest(httpm.GET, "/api/data", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("读取路由失败 %d %s", w.Code, w.Body.String())
+	}
+	var data nodeData
+	if err := json.NewDecoder(w.Body).Decode(&data); err != nil {
+		t.Fatal(err)
+	}
+	want := []subnetRoute{
+		{Route: v4.String(), Approved: true},
+		{Route: plain.String(), Approved: true},
+		{Route: v6.String(), Approved: false},
+	}
+	if !data.AdvertisingExitNode || !slices.Equal(data.AdvertisedRoutes, want) {
+		t.Fatalf("出口节点为 %v，路由为 %v", data.AdvertisingExitNode, data.AdvertisedRoutes)
+	}
+}
+
 func TestServePostRoutes(t *testing.T) {
 	existingExitNodeID := tailcfg.StableNodeID("existing-exit-node")
 	existingRoute := netip.MustParsePrefix("192.168.1.0/24")
+	existingMapping := subnetmap.Mapping{Real: netip.MustParsePrefix("10.0.1.0/24"), Mapped: existingRoute}
+	m := subnetmap.Mapping{Real: existingRoute, Mapped: netip.MustParsePrefix("10.1.1.0/24")}
 
 	existingPrefs := &ipn.Prefs{
 		ExitNodeID:      existingExitNodeID,
 		AdvertiseRoutes: []netip.Prefix{existingRoute},
+		SubnetMappings:  []subnetmap.Mapping{existingMapping},
 	}
 
 	tests := []struct {
@@ -1647,6 +1698,7 @@ func TestServePostRoutes(t *testing.T) {
 		wantEditPrefs  bool // whether EditPrefs (PATCH /prefs) should be called
 		wantExitNodeID tailcfg.StableNodeID
 		wantRoutes     []netip.Prefix
+		wantMappings   []subnetmap.Mapping
 	}{
 		{
 			name:          "empty-request",
@@ -1665,6 +1717,37 @@ func TestServePostRoutes(t *testing.T) {
 			wantEditPrefs:  true,
 			wantExitNodeID: "new-exit-node",
 			wantRoutes:     []netip.Prefix{existingRoute},
+			wantMappings:   []subnetmap.Mapping{existingMapping},
+		},
+		{
+			name:          "advertise-exit-preserves-mapping",
+			data:          postRoutesRequest{SetExitNode: true, AdvertiseExitNode: true},
+			peerCaps:      peerCapabilities{capFeatureExitNodes: true},
+			wantEditPrefs: true,
+			wantRoutes:    []netip.Prefix{existingRoute, tsaddr.AllIPv4(), tsaddr.AllIPv6()},
+			wantMappings:  []subnetmap.Mapping{existingMapping},
+		},
+		{
+			name:           "mixed-routes",
+			data:           postRoutesRequest{SetRoutes: true, AdvertiseRoutes: []string{m.String(), "172.16.0.0/16"}},
+			peerCaps:       peerCapabilities{capFeatureSubnets: true},
+			wantEditPrefs:  true,
+			wantExitNodeID: existingExitNodeID,
+			wantRoutes:     []netip.Prefix{netip.MustParsePrefix("172.16.0.0/16"), m.Mapped},
+			wantMappings:   []subnetmap.Mapping{m},
+		},
+		{
+			name:           "clear-mappings",
+			data:           postRoutesRequest{SetRoutes: true},
+			peerCaps:       peerCapabilities{capFeatureSubnets: true},
+			wantEditPrefs:  true,
+			wantExitNodeID: existingExitNodeID,
+		},
+		{
+			name:     "overlapping-mapping",
+			data:     postRoutesRequest{SetRoutes: true, AdvertiseRoutes: []string{m.String(), m.Real.String()}},
+			peerCaps: peerCapabilities{capFeatureSubnets: true},
+			wantErr:  true,
 		},
 		{
 			name: "SetExitNode-not-allowed",
@@ -1765,6 +1848,14 @@ func TestServePostRoutes(t *testing.T) {
 
 			if gotPrefs == nil {
 				t.Fatal("expected EditPrefs to be called")
+			}
+			if !gotPrefs.AdvertiseRoutesSet || gotPrefs.SubnetMappingsSet != tt.data.SetRoutes {
+				t.Fatalf("路由和映射的更新标记错误 %v", gotPrefs.Pretty())
+			}
+			updated := existingPrefs.Clone()
+			updated.ApplyEdits(gotPrefs)
+			if !slices.Equal(updated.SubnetMappings, tt.wantMappings) {
+				t.Errorf("映射为 %v，期望 %v", updated.SubnetMappings, tt.wantMappings)
 			}
 			if diff := cmp.Diff(tt.wantExitNodeID, gotPrefs.ExitNodeID); diff != "" {
 				t.Errorf("ExitNodeID mismatch (-want +got):\n%s", diff)

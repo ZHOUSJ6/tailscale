@@ -4,6 +4,7 @@
 package checksum
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math/rand/v2"
 	"net/netip"
@@ -219,5 +220,108 @@ func TestNatChecksumsV6TCP(t *testing.T) {
 	}
 	if !tcp.IsChecksumValid(tcpip.AddrFrom16Slice(a2.AsSlice()), tcpip.AddrFrom16Slice(a1.AsSlice()), 0, 0) {
 		t.Fatal("incorrect checksum after updating destination address")
+	}
+}
+
+func TestICMPErrorEmbeddedAddr(t *testing.T) {
+	ip := netip.MustParseAddr
+	v4 := packet.IP4Header{Src: ip("192.0.2.1"), Dst: ip("192.0.2.2")}
+	v6 := packet.IP6Header{Src: ip("2001:db8::1"), Dst: ip("2001:db8::2")}
+	for _, c := range []struct {
+		types                 []byte
+		src, dst, replacement netip.Addr
+	}{
+		{[]byte{3, 11, 12}, v4.Src, v4.Dst, ip("10.0.0.99")},
+		{[]byte{1, 2, 3, 4}, v6.Src, v6.Dst, ip("fd00::99")},
+	} {
+		for _, typ := range c.types {
+			for _, src := range []bool{true, false} {
+				var b []byte
+				if c.src.Is4() {
+					inner := packet.Generate(v4, make([]byte, 16))
+					// 带选项的 IPv4 头，原报文只引用到头部末尾。
+					inner[0] = 0x46
+					binary.BigEndian.PutUint16(inner[10:], fullHeaderChecksumV4(inner[:24]))
+					b = packet.Generate(packet.ICMP4Header{IP4Header: v4, Type: packet.ICMP4Type(typ)}, append(make([]byte, 4), inner[:24]...))
+				} else {
+					inner := packet.Generate(v6, make([]byte, 16))
+					b = packet.Generate(packet.ICMP6Header{IP6Header: v6, Type: packet.ICMP6Type(typ)}, append(make([]byte, 4), inner[:40]...))
+				}
+				var q packet.Parsed
+				q.Decode(b)
+				before := bytes.Clone(b)
+				if UpdateICMPErrorEmbeddedAddr(&q, src, func(netip.Addr) (netip.Addr, bool) {
+					return netip.Addr{}, false
+				}) || !bytes.Equal(b, before) {
+					t.Fatal("未命中映射时改动了报文")
+				}
+				wantSrc, wantDst, old := c.src, c.dst, c.dst
+				if src {
+					old, wantSrc = c.src, c.replacement
+				} else {
+					wantDst = c.replacement
+				}
+				if !UpdateICMPErrorEmbeddedAddr(&q, src, func(a netip.Addr) (netip.Addr, bool) {
+					return c.replacement, a == old
+				}) {
+					t.Fatalf("未改写 IPv%d 类型 %d 引用的 %v", q.IPVersion, typ, old)
+				}
+				tr := q.Transport()
+				inner := tr[8:]
+				var gotSrc, gotDst netip.Addr
+				var sum uint16
+				if c.src.Is4() {
+					gotSrc = netip.AddrFrom4([4]byte(inner[12:16]))
+					gotDst = netip.AddrFrom4([4]byte(inner[16:20]))
+					if fullHeaderChecksumV4(inner) != binary.BigEndian.Uint16(inner[10:]) {
+						t.Fatal("内层 IPv4 校验和错误")
+					}
+				} else {
+					gotSrc = netip.AddrFrom16([16]byte(inner[8:24]))
+					gotDst = netip.AddrFrom16([16]byte(inner[24:40]))
+					sum = checksum.Checksum(b[8:40], uint16(len(tr))+uint16(q.IPProto))
+				}
+				if gotSrc != wantSrc || gotDst != wantDst {
+					t.Errorf("内层地址为 %v -> %v，期望 %v -> %v", gotSrc, gotDst, wantSrc, wantDst)
+				}
+				got := binary.BigEndian.Uint16(tr[2:4])
+				clear(tr[2:4])
+				if want := ^checksum.Checksum(tr, sum); got != want {
+					t.Errorf("ICMPv%d 类型 %d 校验和为 %04x，期望 %04x", q.IPVersion, typ, got, want)
+				}
+			}
+		}
+	}
+}
+
+func TestICMPErrorEmbeddedAddrSkipped(t *testing.T) {
+	ip := netip.MustParseAddr
+	v4 := packet.IP4Header{Src: ip("192.0.2.1"), Dst: ip("192.0.2.2")}
+	v6 := packet.IP6Header{Src: ip("2001:db8::1"), Dst: ip("2001:db8::2")}
+	for _, c := range []struct {
+		v6         bool
+		typ, first byte
+		length     int
+	}{
+		{false, 8, 0x45, 20}, {false, 18, 0x45, 20}, {false, 3, 0x45, 19},
+		{false, 3, 0x44, 20}, {false, 3, 0x46, 20}, {false, 3, 0x65, 40},
+		{true, 128, 0x60, 40}, {true, 1, 0x60, 39}, {true, 1, 0x45, 40},
+	} {
+		pay := make([]byte, 4+c.length)
+		pay[4] = c.first
+		var h packet.Header = packet.ICMP4Header{IP4Header: v4, Type: packet.ICMP4Type(c.typ)}
+		if c.v6 {
+			h = packet.ICMP6Header{IP6Header: v6, Type: packet.ICMP6Type(c.typ)}
+		}
+		b := packet.Generate(h, pay)
+		before := bytes.Clone(b)
+		var q packet.Parsed
+		q.Decode(b)
+		if UpdateICMPErrorEmbeddedAddr(&q, true, func(a netip.Addr) (netip.Addr, bool) {
+			t.Fatalf("不应查询映射 %v", c)
+			return a, false
+		}) || !bytes.Equal(before, b) {
+			t.Errorf("误改报文 %v", c)
+		}
 	}
 }

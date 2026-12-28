@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/netip"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -593,4 +594,21 @@ func containsSetting(settings []getSetting, name string) bool {
 		}
 	}
 	return false
+}
+
+func TestGetSubnetMappings(t *testing.T) {
+	const mixed = "172.16.0.0/16,192.168.1.0/24->10.1.1.0/24"
+	args := upArgsFromOSArgs("linux", "--advertise-routes="+mixed, "--advertise-exit-node")
+	p, err := prefsFromUpArgs(args, t.Logf, new(ipnstate.Status), "linux")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := prefValue("advertise-routes", p, nil).(string)
+	if got != mixed || len(p.SubnetMappings) != 1 || len(p.AdvertiseRoutes) != 4 {
+		t.Fatalf("得到 %q, %v", got, p.Pretty())
+	}
+	routes, ms, err := calcAdvertiseRoutesForSet(false, true, p, setArgsT{advertiseRoutes: got})
+	if err != nil || !slices.Equal(routes, p.AdvertiseRoutes) || !slices.Equal(ms, p.SubnetMappings) {
+		t.Fatalf("往返得到 %v, %v, %v", routes, ms, err)
+	}
 }

@@ -7,9 +7,11 @@ import (
 	"flag"
 	"net/netip"
 	"reflect"
+	"slices"
 	"testing"
 
 	"tailscale.com/ipn"
+	"tailscale.com/net/subnetmap"
 	"tailscale.com/net/tsaddr"
 )
 
@@ -117,7 +119,7 @@ func TestCalcAdvertiseRoutesForSet(t *testing.T) {
 			if tc.setRoutes != nil {
 				sa.advertiseRoutes = *tc.setRoutes
 			}
-			got, err := calcAdvertiseRoutesForSet(tc.setExit != nil, tc.setRoutes != nil, curPrefs, sa)
+			got, _, err := calcAdvertiseRoutesForSet(tc.setExit != nil, tc.setRoutes != nil, curPrefs, sa)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -149,4 +151,39 @@ func TestSetDefaultsMatchUpDefaults(t *testing.T) {
 			t.Errorf("--%s: set defaults to %q, but up defaults to %q", up.Name, set.DefValue, up.DefValue)
 		}
 	})
+}
+
+func TestSetSubnetMappings(t *testing.T) {
+	m := subnetmap.Mapping{Real: netip.MustParsePrefix("192.168.1.0/24"), Mapped: netip.MustParsePrefix("10.1.1.0/24")}
+	p := new(ipn.Prefs)
+	for _, c := range []struct {
+		flag         string
+		args         setArgsT
+		exit, mapped bool
+	}{
+		{"advertise-routes", setArgsT{advertiseRoutes: m.String()}, false, true},
+		{"advertise-exit-node", setArgsT{advertiseDefaultRoute: true}, true, true},
+		{"advertise-exit-node", setArgsT{}, false, true},
+		{"advertise-routes", setArgsT{}, false, false},
+	} {
+		var mp ipn.MaskedPrefs
+		updateMaskedPrefsFromUpOrSetFlag(&mp, c.flag)
+		setRoutes := c.flag == "advertise-routes"
+		if !mp.AdvertiseRoutesSet || mp.SubnetMappingsSet != setRoutes {
+			t.Fatal(mp.Pretty())
+		}
+		routes, mappings, err := calcAdvertiseRoutesForSet(!setRoutes, setRoutes, p, c.args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mp.AdvertiseRoutes, mp.SubnetMappings = routes, mappings
+		p.ApplyEdits(&mp)
+		var want []subnetmap.Mapping
+		if c.mapped {
+			want = []subnetmap.Mapping{m}
+		}
+		if !slices.Equal(mappings, want) || !slices.Equal(p.SubnetMappings, want) || p.AdvertisesExitNode() != c.exit || slices.Contains(p.AdvertiseRoutes, m.Mapped) != c.mapped {
+			t.Fatalf("%s 得到 %v", c.flag, p.Pretty())
+		}
+	}
 }

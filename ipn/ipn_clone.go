@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"tailscale.com/drive"
+	"tailscale.com/net/subnetmap"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tailcfg/peercap"
 	"tailscale.com/types/opt"
@@ -53,6 +54,7 @@ func (src *Prefs) Clone() *Prefs {
 	*dst = *src
 	dst.AdvertiseTags = append(src.AdvertiseTags[:0:0], src.AdvertiseTags...)
 	dst.AdvertiseRoutes = append(src.AdvertiseRoutes[:0:0], src.AdvertiseRoutes...)
+	dst.SubnetMappings = append(src.SubnetMappings[:0:0], src.SubnetMappings...)
 	dst.AdvertiseServices = append(src.AdvertiseServices[:0:0], src.AdvertiseServices...)
 	if src.DriveShares != nil {
 		dst.DriveShares = make([]*drive.Share, len(src.DriveShares))
@@ -93,6 +95,7 @@ var _PrefsCloneNeedsRegeneration = Prefs(struct {
 	ForceDaemon                bool
 	Egg                        bool
 	AdvertiseRoutes            []netip.Prefix
+	SubnetMappings             []subnetmap.Mapping
 	AdvertiseServices          []string
 	Sync                       opt.Bool
 	NoSNAT                     bool

@@ -2235,3 +2235,49 @@ func TestReconnectingIPNBusWatcherGivesUpOnDialFailure(t *testing.T) {
 		t.Errorf("watch attempts = %d, want at least 2", attempts)
 	}
 }
+
+func TestEnsureIPForwardingSubnetMappings(t *testing.T) {
+	const v4 = "192.168.1.0/24->10.1.1.0/24"
+	const v6 = "fd00::/64->2001:db8::/64"
+	for _, tt := range []struct {
+		name, routes string
+		want4, want6 string
+		wantErr      bool
+	}{
+		{"IPv4", v4, "1", "0", false},
+		{"IPv6", v6, "0", "1", false},
+		{"dual", v4 + "," + v6, "1", "1", false},
+		{"mixed", "172.16.0.0/16," + v6, "1", "1", false},
+		{"family", "10.0.0.0/8->fd00::/8", "0", "0", true},
+		{"length", v4 + ",fd00::/64->2001:db8::/48", "0", "0", true},
+		{"syntax", v4 + "->10.2.2.0/24", "0", "0", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			files := map[string]string{
+				filepath.Join(root, "proc/sys/net/ipv4/ip_forward"):          tt.want4,
+				filepath.Join(root, "proc/sys/net/ipv6/conf/all/forwarding"): tt.want6,
+			}
+			for path := range files {
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("0"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := ensureIPForwarding(root, "", "", "", &tt.routes); (err != nil) != tt.wantErr {
+				t.Fatalf("路由 %q 的转发结果不符，错误为 %v", tt.routes, err)
+			}
+			for path, want := range files {
+				got, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(got) != want {
+					t.Errorf("%s 得到 %q，期望 %q", path, got, want)
+				}
+			}
+		})
+	}
+}

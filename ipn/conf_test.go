@@ -4,10 +4,13 @@
 package ipn
 
 import (
+	"encoding/json"
 	"net/netip"
 	"reflect"
 	"slices"
 	"testing"
+
+	"tailscale.com/net/subnetmap"
 )
 
 // TestConfigVAlpha_ToPrefs_AdvertiseRoutes tests that ToPrefs validates routes
@@ -209,5 +212,33 @@ func TestConfigVAlphaToPrefsRemoteConfig(t *testing.T) {
 				t.Errorf("RemoteConfig = %v; want %v", mp.RemoteConfig, tt.wantVal)
 			}
 		})
+	}
+}
+
+func TestConfigRouteMappings(t *testing.T) {
+	var cfg ConfigVAlpha
+	if err := json.Unmarshal([]byte(`{"advertiseRoutes":["10.0.0.0/24","10.1.1.0/24"],"advertiseRouteMappings":["192.168.1.0/24->10.1.1.0/24","fd00::/64->2001:db8::/64"]}`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	mp, err := cfg.ToPrefs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24"), netip.MustParsePrefix("10.1.1.0/24"), netip.MustParsePrefix("2001:db8::/64")}
+	if !mp.AdvertiseRoutesSet || !mp.SubnetMappingsSet || !slices.Equal(mp.AdvertiseRoutes, want) || !slices.Equal(mp.SubnetMappings, cfg.AdvertiseRouteMappings) {
+		t.Fatal(mp.Pretty())
+	}
+	cfg.AdvertiseRoutes = []netip.Prefix{cfg.AdvertiseRouteMappings[0].Real}
+	if _, err := cfg.ToPrefs(); err == nil {
+		t.Fatal("接受了与真实网段重叠的路由")
+	}
+	cfg = ConfigVAlpha{AdvertiseRouteMappings: []subnetmap.Mapping{{}}}
+	if _, err := cfg.ToPrefs(); err == nil {
+		t.Fatal("接受了无效映射")
+	}
+	cfg.AdvertiseRouteMappings = []subnetmap.Mapping{}
+	mp, err = cfg.ToPrefs()
+	if err != nil || !mp.SubnetMappingsSet || !mp.AdvertiseRoutesSet || len(mp.AdvertiseRoutes) != 0 || len(mp.SubnetMappings) != 0 {
+		t.Fatalf("清空映射得到 %v, %v", mp.Pretty(), err)
 	}
 }

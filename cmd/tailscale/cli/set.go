@@ -20,6 +20,7 @@ import (
 	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/ipn"
 	"tailscale.com/net/netutil"
+	"tailscale.com/net/subnetmap"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/safesocket"
 	"tailscale.com/tsconst"
@@ -82,7 +83,7 @@ func newSetFlagSet(goos string, setArgs *setArgsT) *flag.FlagSet {
 	setf.BoolVar(&setArgs.shieldsUp, "shields-up", false, "don't allow incoming connections")
 	setf.BoolVar(&setArgs.runSSH, "ssh", false, "run an SSH server, permitting access per tailnet admin's declared policy")
 	setf.StringVar(&setArgs.hostname, "hostname", "", "hostname to use instead of the one provided by the OS")
-	setf.StringVar(&setArgs.advertiseRoutes, "advertise-routes", "", "routes to advertise to other nodes (comma-separated, e.g. \"10.0.0.0/8,192.168.0.0/24\") or empty string to not advertise routes")
+	setf.StringVar(&setArgs.advertiseRoutes, "advertise-routes", "", advertiseRoutesHelp)
 	setf.BoolVar(&setArgs.advertiseDefaultRoute, "advertise-exit-node", false, "offer to be an exit node for internet traffic for the tailnet")
 	setf.BoolVar(&setArgs.advertiseConnector, "advertise-connector", false, "offer to be an app connector for domain specific internet traffic for the tailnet")
 	setf.BoolVar(&setArgs.updateCheck, "update-check", true, "notify about available Tailscale updates")
@@ -216,7 +217,7 @@ func runSet(ctx context.Context, args []string) (retErr error) {
 		return err
 	}
 	if maskedPrefs.AdvertiseRoutesSet {
-		maskedPrefs.AdvertiseRoutes, err = calcAdvertiseRoutesForSet(advertiseExitNodeSet, advertiseRoutesSet, curPrefs, setArgs)
+		maskedPrefs.AdvertiseRoutes, maskedPrefs.SubnetMappings, err = calcAdvertiseRoutesForSet(advertiseExitNodeSet, advertiseRoutesSet, curPrefs, setArgs)
 		if err != nil {
 			return err
 		}
@@ -297,18 +298,17 @@ func runSet(ctx context.Context, args []string) (retErr error) {
 // advertiseRoutesSet is whether the --advertise-routes flag was set.
 // curPrefs is the current Prefs.
 // setArgs is the parsed command-line arguments.
-func calcAdvertiseRoutesForSet(advertiseExitNodeSet, advertiseRoutesSet bool, curPrefs *ipn.Prefs, setArgs setArgsT) (routes []netip.Prefix, err error) {
-	if advertiseExitNodeSet && advertiseRoutesSet {
-		return netutil.CalcAdvertiseRoutes(setArgs.advertiseRoutes, setArgs.advertiseDefaultRoute)
-
-	}
+func calcAdvertiseRoutesForSet(advertiseExitNodeSet, advertiseRoutesSet bool, curPrefs *ipn.Prefs, setArgs setArgsT) (routes []netip.Prefix, mappings []subnetmap.Mapping, err error) {
 	if advertiseRoutesSet {
-		return netutil.CalcAdvertiseRoutes(setArgs.advertiseRoutes, curPrefs.AdvertisesExitNode())
+		if !advertiseExitNodeSet {
+			setArgs.advertiseDefaultRoute = curPrefs.AdvertisesExitNode()
+		}
+		return netutil.CalcAdvertiseRoutesAndMappings(setArgs.advertiseRoutes, setArgs.advertiseDefaultRoute)
 	}
 	if advertiseExitNodeSet {
 		alreadyAdvertisesExitNode := curPrefs.AdvertisesExitNode()
 		if alreadyAdvertisesExitNode == setArgs.advertiseDefaultRoute {
-			return curPrefs.AdvertiseRoutes, nil
+			return curPrefs.AdvertiseRoutes, curPrefs.SubnetMappings, nil
 		}
 		routes = tsaddr.FilterPrefixesCopy(views.SliceOf(curPrefs.AdvertiseRoutes), func(p netip.Prefix) bool {
 			return p.Bits() != 0
@@ -316,7 +316,7 @@ func calcAdvertiseRoutesForSet(advertiseExitNodeSet, advertiseRoutesSet bool, cu
 		if setArgs.advertiseDefaultRoute {
 			routes = append(routes, tsaddr.AllIPv4(), tsaddr.AllIPv6())
 		}
-		return routes, nil
+		return routes, curPrefs.SubnetMappings, nil
 	}
-	return nil, nil
+	return nil, nil, nil
 }

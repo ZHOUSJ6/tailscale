@@ -14,6 +14,7 @@ import (
 	"github.com/peterbourgon/ff/v3/ffcli"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/net/netutil"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/types/views"
 )
@@ -152,14 +153,7 @@ func prefValue(flagName string, prefs *ipn.Prefs, st *ipnstate.Status) any {
 	case "hostname":
 		return prefs.Hostname
 	case "advertise-routes":
-		var sb strings.Builder
-		for i, r := range tsaddr.WithoutExitRoutes(views.SliceOf(prefs.AdvertiseRoutes)).All() {
-			if i > 0 {
-				sb.WriteByte(',')
-			}
-			sb.WriteString(r.String())
-		}
-		return sb.String()
+		return netutil.FormatAdvertiseRoutes(prefs.AdvertiseRoutes, prefs.SubnetMappings)
 	case "advertise-exit-node":
 		return tsaddr.ContainsExitRoutes(views.SliceOf(prefs.AdvertiseRoutes))
 	case "advertise-connector":
