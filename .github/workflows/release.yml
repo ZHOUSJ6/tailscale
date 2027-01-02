@@ -1,0 +1,233 @@
+name: 编译与发版
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 发布标签，留空时按当前版本自动生成
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CGO_ENABLED: '0'
+
+jobs:
+  meta:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version_short: ${{ steps.version.outputs.version_short }}
+      version_long: ${{ steps.version.outputs.version_long }}
+      version_git_hash: ${{ steps.version.outputs.version_git_hash }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 安装 Tailscale Go 工具链
+        run: |
+          REV=$(cat go.toolchain.rev)
+          curl -fsSL "https://github.com/tailscale/go/releases/download/build-${REV}/linux-amd64.tar.gz" -o /tmp/go.tar.gz
+          sudo rm -rf /usr/local/go
+          sudo mkdir /usr/local/go
+          sudo tar -C /usr/local/go --strip-components=1 -xzf /tmp/go.tar.gz
+          echo /usr/local/go/bin >> "$GITHUB_PATH"
+          echo "GOROOT=/usr/local/go" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ github.job }}-${{ strategy.job-index }}-${{ hashFiles('go.sum', 'go.toolchain.rev') }}
+      - name: 确定发布标签和版本
+        id: version
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          ./build_dist.sh shellvars > "$RUNNER_TEMP/version.sh"
+          source "$RUNNER_TEMP/version.sh"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            TAG="$GITHUB_REF_NAME"
+          fi
+          {
+            echo "tag=${TAG:-v${VERSION_LONG}}"
+            echo "version_short=$VERSION_SHORT"
+            echo "version_long=$VERSION_LONG"
+            echo "version_git_hash=$VERSION_GIT_HASH"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: meta
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - { os: windows, arch: amd64 }
+          - { os: windows, arch: arm64 }
+          - { os: linux, arch: amd64 }
+          - { os: linux, arch: arm64 }
+          - { os: linux, arch: arm, goarm: '7' }
+          - { os: darwin, arch: arm64 }
+          - { os: darwin, arch: amd64 }
+          - { os: freebsd, arch: amd64 }
+    env:
+      TAG: ${{ needs.meta.outputs.tag }}
+      LDFLAGS: >-
+        -s -w
+        -X tailscale.com/version.longStamp=${{ needs.meta.outputs.version_long }}
+        -X tailscale.com/version.shortStamp=${{ needs.meta.outputs.version_short }}
+        -X tailscale.com/version.gitCommitStamp=${{ needs.meta.outputs.version_git_hash }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Tailscale Go 工具链
+        run: |
+          REV=$(cat go.toolchain.rev)
+          curl -fsSL "https://github.com/tailscale/go/releases/download/build-${REV}/linux-amd64.tar.gz" -o /tmp/go.tar.gz
+          sudo rm -rf /usr/local/go
+          sudo mkdir /usr/local/go
+          sudo tar -C /usr/local/go --strip-components=1 -xzf /tmp/go.tar.gz
+          echo /usr/local/go/bin >> "$GITHUB_PATH"
+          echo "GOROOT=/usr/local/go" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ github.job }}-${{ strategy.job-index }}-${{ hashFiles('go.sum', 'go.toolchain.rev') }}
+      - name: 编译并打包
+        env:
+          GOOS: ${{ matrix.os }}
+          GOARCH: ${{ matrix.arch }}
+          GOARM: ${{ matrix.goarm }}
+        run: |
+          mkdir bin dist
+          go build -trimpath -ldflags="$LDFLAGS" -o bin/ ./cmd/tailscale ./cmd/tailscaled
+          name="tailscale-${TAG}-${GOOS}-${GOARCH}${GOARM:+v$GOARM}"
+          if [[ "$GOOS" == windows ]]; then
+            zip -j "dist/$name.zip" bin/tailscale.exe bin/tailscaled.exe
+          else
+            tar -czf "dist/$name.tar.gz" -C bin tailscale tailscaled
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: [meta, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: binaries-*
+          path: dist
+          merge-multiple: true
+      - name: 生成校验文件并发布
+        working-directory: dist
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum *.zip *.tar.gz > SHA256SUMS.txt
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber *.zip *.tar.gz SHA256SUMS.txt
+          else
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --notes-file - *.zip *.tar.gz SHA256SUMS.txt <<'NOTES'
+          ### 网段映射
+          在子网路由器上运行 `tailscale set --advertise-routes="192.168.1.0/24->10.1.1.0/24"`。
+          左边是真实网段，右边是对外公布的网段，两边的前缀长度要相同。
+          在管理后台批准路由后，其他设备就能用 `10.1.1.20` 访问 `192.168.1.20`。
+          多条路由用逗号分隔，已有路由要一起写上。
+
+          ### Windows 替换步骤
+          1. 下载对应架构的 ZIP 并解压，退出托盘程序。
+          2. 以管理员身份打开 PowerShell，运行 `Stop-Service Tailscale`。这会断开 Tailscale 连接。
+          3. 备份安装目录（默认是 `C:\Program Files\Tailscale`）里的 `tailscale.exe` 和 `tailscaled.exe`，再用解压出的同名文件替换。
+          4. 运行 `Start-Service Tailscale`，重新打开托盘程序。
+          NOTES
+          fi
+
+  docker:
+    needs: meta
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TAG: ${{ needs.meta.outputs.tag }}
+      LDFLAGS: >-
+        -s -w
+        -X tailscale.com/version.longStamp=${{ needs.meta.outputs.version_long }}
+        -X tailscale.com/version.shortStamp=${{ needs.meta.outputs.version_short }}
+        -X tailscale.com/version.gitCommitStamp=${{ needs.meta.outputs.version_git_hash }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Tailscale Go 工具链
+        run: |
+          REV=$(cat go.toolchain.rev)
+          curl -fsSL "https://github.com/tailscale/go/releases/download/build-${REV}/linux-amd64.tar.gz" -o /tmp/go.tar.gz
+          sudo rm -rf /usr/local/go
+          sudo mkdir /usr/local/go
+          sudo tar -C /usr/local/go --strip-components=1 -xzf /tmp/go.tar.gz
+          echo /usr/local/go/bin >> "$GITHUB_PATH"
+          echo "GOROOT=/usr/local/go" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ github.job }}-${{ strategy.job-index }}-${{ hashFiles('go.sum', 'go.toolchain.rev') }}
+      - name: 编译容器程序并生成 Dockerfile
+        env:
+          GOOS: linux
+        run: |
+          for arch in amd64 arm64; do
+            mkdir -p "image/linux/$arch"
+            GOARCH="$arch" go build -trimpath -tags="ts_kube,ts_package_container" -ldflags="$LDFLAGS" \
+              -o "image/linux/$arch/" ./cmd/tailscale ./cmd/tailscaled ./cmd/containerboot
+          done
+          cat > image/Dockerfile <<'EOF'
+          FROM tailscale/alpine-base:3.24
+          ARG TARGETOS
+          ARG TARGETARCH
+          COPY ${TARGETOS}/${TARGETARCH}/ /usr/local/bin/
+          ENTRYPOINT ["/usr/local/bin/containerboot"]
+          EOF
+      - name: 确定镜像标签和推送位置
+        id: images
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          ghcr="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/tailscale"
+          tags="$ghcr:$TAG,$ghcr:latest"
+          if [[ -n "$DOCKERHUB_USERNAME" && -n "$DOCKERHUB_TOKEN" ]]; then
+            echo "dockerhub=true" >> "$GITHUB_OUTPUT"
+            tags="$tags,$DOCKERHUB_USERNAME/tailscale:$TAG,$DOCKERHUB_USERNAME/tailscale:latest"
+          fi
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/login-action@v3
+        if: steps.images.outputs.dockerhub == 'true'
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./image
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.images.outputs.tags }}
